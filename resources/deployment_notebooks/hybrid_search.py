@@ -12,8 +12,10 @@ import nest_asyncio
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.runtime import dbutils
 from loguru import logger
+from mlflow.types.agent import ChatContext
+from mlflow.types.responses import ResponsesAgentRequest
 
-from polderbot.agent import PolderAgent, remove_session_id_from_span
+from polderbot.agent import PolderAgent, remove_conversation_id_from_span
 from polderbot.config import load_config
 from polderbot.evaluation import evaluate_agent
 from polderbot.memory import LakebaseMemory
@@ -52,7 +54,7 @@ if not genie_tools:
 
 all_tools = [create_search_documents_tool(pgvector), *genie_tools]
 mlflow.set_experiment(cfg.experiment_path)
-mlflow.tracing.configure(span_processors=[remove_session_id_from_span])  # type: ignore
+mlflow.tracing.configure(span_processors=[remove_conversation_id_from_span])  # type: ignore
 
 client_id = dbutils.secrets.get(catalog=cfg.catalog, schema=cfg.schema, key="databricks_client_id")  # type: ignore
 client_secret = dbutils.secrets.get(catalog=cfg.catalog, schema=cfg.schema, key="databricks_client_secret")  # type: ignore
@@ -73,34 +75,56 @@ agent = PolderAgent(
 )
 
 # COMMAND ----------
-session_id = str(uuid4())
-response = agent.generate_message(
-    "What is the current status of Elahuizen according to the meeting documents?", session_id=session_id
+conversation_id = str(uuid4())
+response = agent.predict(
+    ResponsesAgentRequest(
+        input=[
+            {
+                "role": "user",
+                "content": "What is the current status of Elahuizen according to the meeting documents?",
+            }
+        ],
+        context=ChatContext(conversation_id=conversation_id),
+    )
 )
 logger.info(response)
 
 # COMMAND ----------
 
-follow_up_response = agent.generate_message(
-    "What was my previous question?",
-    session_id=session_id,
+follow_up_response = agent.predict(
+    ResponsesAgentRequest(
+        input=[{"role": "user", "content": "What was my previous question?"}],
+        context=ChatContext(conversation_id=conversation_id),
+    )
 )
 logger.info(follow_up_response)
 
 # COMMAND ----------
 
-genie_tools_response = agent.generate_message(
-    "How many documents are available in total? Query the genie space for this information.",
-    session_id=session_id,
+genie_tools_response = agent.predict(
+    ResponsesAgentRequest(
+        input=[
+            {
+                "role": "user",
+                "content": (
+                    "How many documents are available in total? "
+                    "Query the genie space for this information."
+                ),
+            }
+        ],
+        context=ChatContext(conversation_id=conversation_id),
+    )
 )
 logger.info(genie_tools_response)
 
 # COMMAND ----------
 
-new_session_id = str(uuid4())
-new_conversation_response = agent.generate_message(
-    "What was my previous question?",
-    session_id=new_session_id,
+new_conversation_id = str(uuid4())
+new_conversation_response = agent.predict(
+    ResponsesAgentRequest(
+        input=[{"role": "user", "content": "What was my previous question?"}],
+        context=ChatContext(conversation_id=new_conversation_id),
+    )
 )
 logger.info(new_conversation_response)
 

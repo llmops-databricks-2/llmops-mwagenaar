@@ -17,7 +17,7 @@ dependencies = [
     "openai==2.14.0",
     "databricks-mcp==0.4.0",
     "backoff==2.2.1",
-    "mlflow==3.16.1",
+    "mlflow==3.12",
     "nest-asyncio==1.6.0",
     "databricks-agents==1.12.0",
     "psycopg==3.3.2",
@@ -86,6 +86,7 @@ docstring-code-format = true
 dev = [
     "databricks-connect~=18.0.0",
     "pre-commit>=4.7.0",
+    "pyright>=1.1.414",
     "pytest>=8.4.2",
     "ruff>=0.17.1",
 ]

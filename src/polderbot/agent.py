@@ -1,6 +1,7 @@
 """Minimal agent using an OpenAI-compatible Databricks endpoint."""
 
 import json
+from collections.abc import Generator
 from typing import Any, Protocol, cast
 from uuid import uuid4
 
@@ -8,6 +9,13 @@ import mlflow
 from databricks.sdk import WorkspaceClient
 from mlflow.entities import SpanType
 from mlflow.entities.span import LiveSpan
+from mlflow.pyfunc.model import ResponsesAgent
+from mlflow.types.responses import (
+    ResponsesAgentRequest,
+    ResponsesAgentResponse,
+    ResponsesAgentStreamEvent,
+)
+from mlflow.types.responses_helpers import OutputItem
 from openai import OpenAI, omit
 from openai.types.chat import ChatCompletionMessage, ChatCompletionMessageParam
 from openai.types.chat.chat_completion_message_function_tool_call_param import (
@@ -28,31 +36,65 @@ _FINAL_ANSWER_INSTRUCTION = (
 )
 
 
-def remove_session_id_from_span(span: LiveSpan) -> None:
-    """Remove session IDs from captured span inputs before export.
+def get_response_text(response: ResponsesAgentResponse) -> str:
+    """Extract assistant text from a Responses agent response.
+
+    Args:
+        response: Response whose message output items should be read.
+
+    Returns:
+        The concatenated assistant output text.
+
+    """
+    text_parts: list[str] = []
+    for item in response.output:
+        item_data = item.model_dump()
+        if item_data.get("type") != "message":
+            continue
+
+        for content in item_data.get("content", []):
+            content_data = content
+            if not isinstance(content_data, dict):
+                continue
+            if content_data.get("type") == "output_text":
+                text = content_data.get("text")
+                if isinstance(text, str):
+                    text_parts.append(text)
+
+    return "".join(text_parts)
+
+
+def remove_conversation_id_from_span(span: LiveSpan) -> None:
+    """Remove conversation IDs from captured span inputs before export.
 
     Args:
         span: Span to filter.
 
     """
     inputs = span.inputs
-    if isinstance(inputs, dict) and "session_id" in inputs:
-        span.set_inputs({key: value for key, value in inputs.items() if key != "session_id"})
+    if isinstance(inputs, dict):
+        span.set_inputs(
+            {key: _remove_conversation_ids(value) for key, value in inputs.items() if key != "conversation_id"}
+        )
 
 
 class MessageStore(Protocol):
     """Append and retrieve JSON-compatible messages for a session."""
 
-    def load_messages(self, session_id: str) -> list[dict[str, Any]]:
+    def load_messages(self, conversation_id: str) -> list[dict[str, Any]]:
         """Load a session's messages in order."""
         ...
 
-    def save_messages(self, session_id: str, messages: list[dict[str, Any]]) -> None:
+    def save_messages(
+        self,
+        conversation_id: str,
+        messages: list[dict[str, Any]],
+    ) -> None:
         """Append new messages to a session."""
         ...
 
 
-class PolderAgent:
+class PolderAgent(ResponsesAgent):
     """Call a chat model and execute its requested function tools."""
 
     def __init__(
@@ -96,102 +138,190 @@ class PolderAgent:
         base_url = f"{workspace.config.host.rstrip('/')}/ai-gateway/mlflow/v1"
         self.client = OpenAI(api_key=token, base_url=base_url)
 
-    def generate_message(
-        self,
-        message: str,
-        *,
-        session_id: str | None = None,
-    ) -> str:
-        """Send a message and execute requested tools until the model responds.
+    @mlflow.trace(name="predict", span_type=SpanType.AGENT)
+    def predict(self, request: ResponsesAgentRequest) -> ResponsesAgentResponse:
+        """Generate a Responses Agent result for an MLflow model request.
 
-        Pass a session ID to continue a conversation using the configured memory.
-        Otherwise, create a new session ID. When memory is configured, load and
-        save each session's messages as they are generated.
+        Pass ``request.context.conversation_id`` to continue a conversation
+        using configured memory. A new conversation ID is generated for each
+        request when none is supplied. Repeated history at the boundary between
+        stored messages and request input is not appended or persisted again.
 
         Args:
-            message: User request to send to the model.
-            session_id: Session to continue; requires configured memory when
-                supplied. A new ID is generated when omitted.
+            request: Responses Agent request containing input items and optional
+                conversation context.
 
         Returns:
-            The model's final text response.
-
-        Raises:
-            ValueError: If a supplied session has no store or the model requests
-                an unsupported tool call type.
-            RuntimeError: If the model provides no text or requests tools when disabled.
+            The completed response, including tool events and the final message.
 
         """
         try:
-            return self._generate_message(message, session_id=session_id)
+            response = self._create_prediction_response(request)
+            return ResponsesAgentResponse(
+                output=response.output,
+                custom_outputs=request.custom_inputs,
+            )
         finally:
             mlflow.flush_trace_async_logging()
 
-    @mlflow.trace(name="generate_message", span_type=SpanType.AGENT)
-    def _generate_message(
+    def predict_stream(
         self,
-        message: str,
-        *,
-        session_id: str | None,
-    ) -> str:
-        """Generate a response within the agent trace.
+        request: ResponsesAgentRequest,
+    ) -> Generator[ResponsesAgentStreamEvent, None, None]:
+        """Yield completed Responses Agent output items for an MLflow request.
+
+        Pass ``request.context.conversation_id`` to continue a conversation
+        using configured memory. A new conversation ID is generated for each
+        request when none is supplied. Repeated history at the boundary between
+        stored messages and request input is not appended or persisted again.
 
         Args:
-            message: User request to send to the model.
-            session_id: Session to continue, or None to create a new one.
+            request: Responses Agent request containing input items and optional
+                conversation context.
+
+        Yields:
+            Completed output-item events for model tool calls, tool results, and
+            the final assistant message.
+
+        """
+        try:
+            yield from self._create_prediction_stream_events(request)
+        finally:
+            mlflow.flush_trace_async_logging()
+
+    @mlflow.trace(name="predict_stream", span_type=SpanType.AGENT)
+    def _create_prediction_stream_events(
+        self,
+        request: ResponsesAgentRequest,
+    ) -> list[ResponsesAgentStreamEvent]:
+        """Create all completed output-item events inside a tracing span.
+
+        Args:
+            request: Responses Agent request to process.
 
         Returns:
-            The model's final text response.
+            Completed output-item events produced by the agent.
+
+        """
+        response = self._create_prediction_response(request)
+        return [
+            ResponsesAgentStreamEvent.model_validate({"type": "response.output_item.done", "item": item})
+            for item in response.output
+        ]
+
+    def _create_prediction_response(
+        self,
+        request: ResponsesAgentRequest,
+    ) -> ResponsesAgentResponse:
+        """Generate an agent response from an MLflow request.
+
+        Args:
+            request: Responses Agent request to process.
+
+        Returns:
+            Generated output items.
 
         Raises:
-            ValueError: If a supplied session has no store or a tool call is unsupported.
+            ValueError: If the session ID is not a string.
+
+        """
+        conversation_id = request.context.conversation_id if request.context is not None else None
+        if conversation_id is not None and not conversation_id.strip():
+            raise ValueError("context.conversation_id must not be empty.")
+
+        request_messages = cast(
+            list[ChatCompletionMessageParam],
+            self.prep_msgs_for_cc_llm(request.input),
+        )
+        return self._generate_response(
+            request_messages,
+            conversation_id=conversation_id,
+        )
+
+    def _generate_response(
+        self,
+        request_messages: list[ChatCompletionMessageParam],
+        *,
+        conversation_id: str | None,
+    ) -> ResponsesAgentResponse:
+        """Run the conversation loop for one or more request messages.
+
+        Args:
+            request_messages: New Responses Agent input converted to chat messages.
+            conversation_id: Conversation to continue, or None to create a new one.
+
+        Returns:
+            A Responses Agent response containing the final answer and tool events.
+
+        Raises:
+            ValueError: If a conversation has no store or a tool call is unsupported.
             RuntimeError: If the model provides no text or requests tools when disabled.
 
         """
-        if session_id is not None and self.memory is None:
-            raise ValueError("A message store is required for a session")
+        if conversation_id is not None and self.memory is None:
+            raise ValueError("A message store is required for a conversation")
 
-        if session_id is None:
-            session_id = str(uuid4())
+        if conversation_id is None:
+            conversation_id = str(uuid4())
 
-        mlflow.update_current_trace(session_id=session_id, metadata=self.trace_metadata)
+        mlflow.update_current_trace(
+            session_id=conversation_id,
+            metadata=self.trace_metadata,
+        )
 
-        messages = self._initialize_messages(message, session_id=session_id)
+        messages = self._initialize_messages(
+            request_messages,
+            conversation_id=conversation_id,
+        )
+        output_items: list[OutputItem] = []
 
         for _ in range(self.max_tool_rounds):
-            answer = self._run_iteration(messages, session_id, allow_tools=True)
+            answer, iteration_items = self._run_iteration(
+                messages,
+                conversation_id,
+                allow_tools=True,
+            )
+            output_items.extend(iteration_items)
 
             if answer is not None:
-                return answer
+                return ResponsesAgentResponse(output=output_items)
 
         final_messages: list[ChatCompletionMessageParam] = [
             *messages,
             {"role": "system", "content": _FINAL_ANSWER_INSTRUCTION},
         ]
-        answer = self._run_iteration(final_messages, session_id, allow_tools=False)
+        answer, iteration_items = self._run_iteration(
+            final_messages,
+            conversation_id,
+            allow_tools=False,
+        )
+        output_items.extend(iteration_items)
         if answer is None:
             raise RuntimeError("Model did not provide a final answer.")
-        return answer
+        return ResponsesAgentResponse(output=output_items)
 
-    @mlflow.trace(name="initialize_messages", span_type=SpanType.RETRIEVER)
+    @mlflow.trace(name="prepare_conversation", span_type=SpanType.MEMORY)
     def _initialize_messages(
         self,
-        message: str,
+        request_messages: list[ChatCompletionMessageParam],
         *,
-        session_id: str,
+        conversation_id: str,
     ) -> list[ChatCompletionMessageParam]:
         """Load prior conversation history and append the incoming user message.
 
         Args:
-            message: User request to append.
-            session_id: Session ID to load from and persist to when configured.
+            request_messages: Converted request messages to merge with history.
+            conversation_id: Conversation to load from and persist to when configured.
 
         Returns:
             The initialized message list including system prompt and user turn.
 
         """
         if self.memory is not None:
-            previous = cast(list[ChatCompletionMessageParam], self.memory.load_messages(session_id))
+            previous = cast(
+                list[ChatCompletionMessageParam],
+                self.memory.load_messages(conversation_id),
+            )
         else:
             previous = []
 
@@ -201,28 +331,34 @@ class PolderAgent:
             "If the information is insufficient, say so."
         )
         messages: list[ChatCompletionMessageParam] = [{"role": "system", "content": system_prompt}, *previous]
-        user_message: ChatCompletionMessageParam = {"role": "user", "content": message}
-        self._append_message(messages, user_message, session_id)
+        overlap = self._find_history_overlap(previous, request_messages)
+        for request_message in request_messages[overlap:]:
+            self._append_message(
+                messages,
+                request_message,
+                conversation_id,
+            )
 
         return messages
 
-    @mlflow.trace(name="run_iteration", span_type=SpanType.CHAIN)
+    @mlflow.trace(name="execute_round", span_type=SpanType.CHAIN)
     def _run_iteration(
         self,
         messages: list[ChatCompletionMessageParam],
-        session_id: str,
+        conversation_id: str,
         *,
         allow_tools: bool,
-    ) -> str | None:
+    ) -> tuple[str | None, list[OutputItem]]:
         """Execute one model call and any requested function tools.
 
         Args:
             messages: Conversation messages updated in place.
-            session_id: Session ID for persisting new messages when configured.
+            conversation_id: Conversation ID for persisting new messages.
             allow_tools: Whether this model call may request tools.
 
         Returns:
-            The model's final text answer, or None when tools were executed.
+            The final text answer, or None when tools were executed, and all
+            output items produced by this iteration.
 
         Raises:
             ValueError: If the model requests an unsupported tool call type.
@@ -231,13 +367,21 @@ class PolderAgent:
 
         """
         assistant_message = self._call_model(messages, allow_tools=allow_tools)
+        output_items: list[OutputItem] = []
 
         if not assistant_message.tool_calls:
             if assistant_message.content is None:
                 raise RuntimeError("Model did not provide a final answer.")
 
-            self._append_message(messages, {"role": "assistant", "content": assistant_message.content}, session_id)
-            return assistant_message.content
+            self._append_message(
+                messages,
+                {"role": "assistant", "content": assistant_message.content},
+                conversation_id,
+            )
+            output_items.append(
+                OutputItem.model_validate(self.create_text_output_item(assistant_message.content, str(uuid4())))
+            )
+            return assistant_message.content, output_items
 
         if not allow_tools:
             raise RuntimeError("Model requested tools when tools were disabled.")
@@ -258,17 +402,34 @@ class PolderAgent:
                     },
                 }
             )
+            output_items.append(
+                OutputItem.model_validate(
+                    self.create_function_call_item(
+                        id=tool_call.id,
+                        call_id=tool_call.id,
+                        name=tool_call.function.name,
+                        arguments=tool_call.function.arguments,
+                    )
+                )
+            )
         self._append_message(
-            messages, {"role": "assistant", "content": assistant_message.content, "tool_calls": calls}, session_id
+            messages,
+            {"role": "assistant", "content": assistant_message.content, "tool_calls": calls},
+            conversation_id,
         )
 
         for call in calls:
             result = self._execute_tool(call["function"]["name"], call["function"]["arguments"])
-            self._append_message(messages, {"role": "tool", "tool_call_id": call["id"], "content": result}, session_id)
+            self._append_message(
+                messages,
+                {"role": "tool", "tool_call_id": call["id"], "content": result},
+                conversation_id,
+            )
+            output_items.append(OutputItem.model_validate(self.create_function_call_output_item(call["id"], result)))
 
-        return None
+        return None, output_items
 
-    @mlflow.trace(name="call_model", span_type=SpanType.CHAT_MODEL)
+    @mlflow.trace(name="chat_completion", span_type=SpanType.CHAT_MODEL)
     def _call_model(self, messages: list[ChatCompletionMessageParam], *, allow_tools: bool) -> ChatCompletionMessage:
         """Request the next assistant message from the chat model.
 
@@ -307,10 +468,49 @@ class PolderAgent:
         self,
         messages: list[ChatCompletionMessageParam],
         message: ChatCompletionMessageParam,
-        session_id: str,
+        conversation_id: str,
     ) -> None:
         """Persist a new message before adding it to the conversation."""
         if self.memory is not None:
-            self.memory.save_messages(session_id, [dict(message)])
+            self.memory.save_messages(conversation_id, [dict(message)])
 
         messages.append(message)
+
+    @staticmethod
+    def _find_history_overlap(
+        previous: list[ChatCompletionMessageParam],
+        incoming: list[ChatCompletionMessageParam],
+    ) -> int:
+        """Find repeated request history at the end of persisted messages.
+
+        Args:
+            previous: Messages already stored for the conversation.
+            incoming: Messages supplied by the current MLflow request.
+
+        Returns:
+            Number of leading incoming messages already present at the stored
+            history boundary.
+
+        """
+        max_overlap = min(len(previous), len(incoming))
+        for overlap in range(max_overlap, 0, -1):
+            if previous[-overlap:] == incoming[:overlap]:
+                return overlap
+        return 0
+
+
+def _remove_conversation_ids(value: object) -> object:
+    """Copy trace inputs while removing native conversation IDs.
+
+    Args:
+        value: Trace input value to sanitize.
+
+    Returns:
+        A copy with all ``conversation_id`` fields removed.
+
+    """
+    if isinstance(value, dict):
+        return {key: _remove_conversation_ids(item) for key, item in value.items() if key != "conversation_id"}
+    if isinstance(value, list):
+        return [_remove_conversation_ids(item) for item in value]
+    return value
