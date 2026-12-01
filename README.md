@@ -18,6 +18,22 @@ fragments and answers using only those sources, with citations. Example question
 - Summarise the proposal for agenda item X.
 - In which meetings was water-level management discussed?
 
+The agent retrieves conversation history, selects the document search and
+Genie tools as needed, and answers through the configured model. Reusing a
+`session_id` resumes a conversation stored in Lakebase.
+
+```mermaid
+flowchart LR
+    A[User message and session ID] --> B[Load Lakebase history]
+    B --> C{Model}
+    C -->|Document content| D[Hybrid search]
+    C -->|Structured question| E[Genie through MCP]
+    D --> F[Execute tools and save results]
+    E --> F
+    C -->|Direct answer| G[Return and save answer]
+    F --> C
+```
+
 ## First deployment
 
 The Genie space requires the documents metadata table to exist before the full
@@ -74,56 +90,53 @@ supports inclusive, timezone-aware `document_date_from` and `document_date_to`
 bounds. These filter on the date a document was last discussed and exclude
 undated documents when a bound is supplied.
 
-### Agent
+### Evaluate and deploy the Databricks App
 
-```text
-User message + session ID
-        |
-        v
-Load conversation history from Lakebase
-        |
-        v
-Model selects tools or answers directly
-        |
-        +-- Document content --> hybrid document search
-        +-- Structured questions and counts --> Genie through MCP
-        +-- Combined questions --> potentially use both
-        |
-        v
-Execute requested tools and save messages and results
-        |
-        v
-Return tool results to the model; repeat within the tool-round limit
-        |
-        v
-Generate without tools if the limit is reached; save and return the answer
-```
+The [`evaluate_deploy_app` notebook](resources/deployment_notebooks/evaluate_deploy_app.py)
+validates and deploys the App after bundle resource deployment. It evaluates the
+agent in MLflow, grants the App identity access to its Unity Catalog secrets,
+grants the runtime identity access to trace tables, and deploys the uploaded
+source. It then exchanges an OAuth token and sends a smoke-test request through
+the Responses API; anything other than HTTP 200 fails the job.
 
-The model chooses tools and arguments; code handles execution and memory. Each
-user message allows up to `max_tool_rounds` tool rounds (five by default), each
-of which can contain multiple tool calls. Set it to zero to disable tool rounds.
-If the model has not answered after those rounds, it receives the
-results and must answer in a final call without tools. Hybrid search retrieves
-document passages, while Genie answers structured questions such as document
-counts. The agent provides a default system prompt, which can be overridden.
+The notebook stops the App afterwards to avoid course compute costs. The job is
+defined in [`evaluate_deploy_app.yml`](resources/evaluate_deploy_app.yml) and
+receives the target, source path, Genie space ID, Git SHA, and branch.
 
-Initialize `LakebaseMemory` with `ensure_schema()` and reuse a `session_id` to
-resume a conversation. If omitted, a new UUID4 session ID is generated for
-each call. Messages are persisted when memory is configured; without memory,
-the call is a one-off conversation. To continue a conversation, supply and
-reuse your own session ID. The notebook creates new session IDs on each run.
-Each turn creates a separate MLflow trace, grouped by its session ID.
-Pass `trace_metadata` to `PolderAgent` to add optional string metadata to each
-trace. Avoid including secrets or sensitive data in trace metadata.
+## Databricks App
 
-Serialize turns for each session externally; incomplete tool exchanges are not
-repaired. Create a new agent when its 20-minute workspace token expires.
-Grounded answers with reliable citations remain a goal.
+[`agent_app.yml`](resources/agent_app.yml) defines an MLflow AgentServer
+Databricks App named `agent-polderbot-${bundle.target}`. It starts with
+`uv run start-server` and exposes non-streaming and streaming Responses API
+handlers.
+
+At startup, the App selects the target from `POLDERBOT_ENV`, reads runtime
+service principal credentials from Unity Catalog, and initializes and caches
+the target agent. The bundle configures MLflow, application permissions, and
+OpenTelemetry tables. `GIT_SHA` and `GIT_BRANCH` record the deployed revision.
+
+## CI/CD
+
+[`ci.yml`](.github/workflows/ci.yml) runs with read-only permissions for pull
+requests, manual dispatches, and CD calls. It installs the frozen dependencies,
+runs pre-commit checks, and executes pytest.
+
+[`cd.yml`](.github/workflows/cd.yml) runs on pushes to `main` and manual
+dispatches in this order: `CI -> acc -> prd`. Acceptance and production use
+[`deploy-environment.yml`](.github/workflows/deploy-environment.yml) workflow.
+The `acc` and `prd` GitHub environments provide `DATABRICKS_HOST` and
+`DATABRICKS_CLIENT_ID`; deployment authenticates with GitHub OIDC, deploys the
+bundle, and runs `evaluate_deploy_app`. The `prd` job waits for its required
+reviewers after acceptance succeeds.
+
+Git SHA and branch values are passed to the bundle for release traceability.
+Deployments are serialized by the `databricks-release` concurrency group.
 
 ## Status
 
 This is an example project for the LLMOps with Databricks course. It takes
 shortcuts for learning purposes, is not finished, and is not production-ready.
 The ingestion, embedding, synchronization, and example search code are present,
-but the end-user assistant, grounded answers with citations, and
-metadata-filtering experience remain goals rather than a completed application.
+along with a deployable Databricks App and a smoke-tested release workflow.
+Grounded answers with citations and the complete metadata-filtering experience
+remain goals.

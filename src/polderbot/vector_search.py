@@ -1,4 +1,4 @@
-"""Lakebase pgvector search over the arXiv chunks Synced Table."""
+"""Lakebase pgvector search over the document chunks Synced Table."""
 
 from __future__ import annotations
 
@@ -36,13 +36,13 @@ def get_lakebase_branch(project_id: str) -> str:
 class LakebasePgVectorManager:
     """Search chunk embeddings in a Lakebase Synced Table with pgvector.
 
-    The Synced Table is a read-only copy of arxiv_chunks_table, created with a
+    The Synced Table is a read-only copy of the configured chunks table, created with a
     type override so that `embedding` is a pgvector vector column. Full-text
     search uses an expression index, built on the same expression the queries use.
     Connections use a writable endpoint on the project's production branch.
     """
 
-    synced_table_name = "arxiv_chunks_synced"
+    synced_table_name = "document_chunks_synced"
 
     def __init__(
         self,

@@ -1,11 +1,16 @@
 """Minimal agent using an OpenAI-compatible Databricks endpoint."""
 
+from __future__ import annotations
+
+import asyncio
 import json
+import os
 from collections.abc import Generator
 from typing import Any, Protocol, cast
 from uuid import uuid4
 
 import mlflow
+import nest_asyncio
 from databricks.sdk import WorkspaceClient
 from mlflow.entities import SpanType
 from mlflow.entities.span import LiveSpan
@@ -22,9 +27,12 @@ from openai.types.chat.chat_completion_message_function_tool_call_param import (
     ChatCompletionMessageFunctionToolCallParam,
 )
 
-from polderbot.tools import ToolInfo
+from polderbot.config import ProjectConfig
+from polderbot.memory import LakebaseMemory
+from polderbot.synced_tables import get_document_chunks_synced_table_name
+from polderbot.tools import ToolInfo, create_mcp_tools, create_search_documents_tool
+from polderbot.vector_search import LakebasePgVectorManager
 
-_TOKEN_LIFETIME_SECONDS = 1200
 _DEFAULT_MAX_TOOL_ROUNDS = 5
 _DEFAULT_SYSTEM_PROMPT = (
     "You are an assistant for meetings and documents from Wetterskip Fryslân. "
@@ -34,6 +42,115 @@ _FINAL_ANSWER_INSTRUCTION = (
     "No more tools are available. Answer the user's question using the information already gathered. "
     "If the information is insufficient, say so."
 )
+
+
+def initialize_lakebase_environment(cfg: ProjectConfig, workspace: WorkspaceClient) -> None:
+    """Configure Lakebase service-principal credentials from Unity Catalog.
+
+    Args:
+        cfg: Project settings identifying the credential secrets.
+        workspace: Workspace client used to read the Unity Catalog secrets.
+
+    Raises:
+        RuntimeError: If the client ID, client secret, or workspace host is
+            unavailable.
+
+    """
+    client_id = workspace.secrets_uc.get_secret(
+        full_name=f"{cfg.catalog}.{cfg.schema}.databricks_client_id",
+        include_value=True,
+    ).effective_value
+    client_secret = workspace.secrets_uc.get_secret(
+        full_name=f"{cfg.catalog}.{cfg.schema}.databricks_client_secret",
+        include_value=True,
+    ).effective_value
+    host = workspace.config.host
+
+    if not client_id or not client_secret or not host:
+        raise RuntimeError("Lakebase service-principal credentials and workspace host are required")
+
+    os.environ["LAKEBASE_SP_CLIENT_ID"] = client_id
+    os.environ["LAKEBASE_SP_CLIENT_SECRET"] = client_secret
+    os.environ["LAKEBASE_SP_HOST"] = host
+
+
+def get_default_polderagent(
+    cfg: ProjectConfig,
+    workspace: WorkspaceClient,
+    env: str,
+    *,
+    trace_metadata: dict[str, str] | None = None,
+) -> PolderAgent:
+    """Create the standard Polderbot agent with tools and Lakebase memory.
+
+    Args:
+        cfg: Project settings for the agent, tools, and Lakebase project.
+        workspace: Authenticated workspace client.
+        env: Bundle target used to select the environment's synced table.
+        trace_metadata: Optional metadata attached to agent traces.
+
+    Returns:
+        Agent configured with document search, Genie, and Lakebase memory.
+
+    Raises:
+        ValueError: If the Genie space is not configured.
+        RuntimeError: If required credentials are missing or Genie has no tools.
+
+    """
+    nest_asyncio.apply()
+    return asyncio.run(
+        _get_default_polderagent(
+            cfg=cfg,
+            workspace=workspace,
+            env=env,
+            trace_metadata=trace_metadata,
+        )
+    )
+
+
+async def _get_default_polderagent(
+    cfg: ProjectConfig,
+    workspace: WorkspaceClient,
+    env: str,
+    *,
+    trace_metadata: dict[str, str] | None = None,
+) -> PolderAgent:
+    """Asynchronously build the default agent's MCP-backed tools.
+
+    Args:
+        cfg: Project settings for the agent, tools, and Lakebase project.
+        workspace: Authenticated workspace client.
+        env: Bundle target used to select the environment's synced table.
+        trace_metadata: Optional metadata attached to agent traces.
+
+    Returns:
+        Agent configured with document search, Genie, and Lakebase memory.
+
+    """
+    if not cfg.genie_space_id:
+        raise ValueError("Configure genie_space_id before creating the default Polderbot agent")
+
+    initialize_lakebase_environment(cfg, workspace)
+    pgvector = LakebasePgVectorManager(
+        config=cfg,
+        workspace=workspace,
+        synced_table_name=get_document_chunks_synced_table_name(cfg, env),
+    )
+    genie_url = f"{workspace.config.host.rstrip('/')}/api/2.0/mcp/genie/{cfg.genie_space_id}"
+    genie_tools = await create_mcp_tools(workspace, [genie_url])
+    if not genie_tools:
+        raise RuntimeError("The Genie MCP server did not provide any tools")
+
+    memory = LakebaseMemory(project_id=cfg.lakebase_project_id, workspace=workspace)
+    memory.ensure_schema()
+
+    return PolderAgent(
+        workspace=workspace,
+        llm_endpoint=cfg.llm_endpoint,
+        tools=[create_search_documents_tool(pgvector), *genie_tools],
+        memory=memory,
+        trace_metadata=trace_metadata,
+    )
 
 
 def get_response_text(response: ResponsesAgentResponse) -> str:
@@ -125,7 +242,7 @@ class PolderAgent(ResponsesAgent):
         if max_tool_rounds < 0:
             raise ValueError("max_tool_rounds must be non-negative.")
 
-        token = workspace.tokens.create(lifetime_seconds=_TOKEN_LIFETIME_SECONDS).token_value
+        token = workspace.config.authenticate()["Authorization"].removeprefix("Bearer ")
 
         self.llm_endpoint = llm_endpoint
         self.system_prompt = system_prompt
