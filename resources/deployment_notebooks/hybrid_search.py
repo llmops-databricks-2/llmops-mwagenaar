@@ -74,10 +74,7 @@ genie_tools_response = agent.predict(
         input=[
             Message(
                 role="user",
-                content=(
-                    "How many documents are available in total? "
-                    "Query the genie space for this information."
-                ),
+                content=("How many documents are available in total? Query the genie space for this information."),
             )
         ],
         context=ChatContext(conversation_id=conversation_id),

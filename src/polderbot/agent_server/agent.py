@@ -18,7 +18,11 @@ if os.getenv("GENIE_SPACE_ID"):
 
 import mlflow  # noqa: E402
 from mlflow.genai.agent_server import invoke, stream  # noqa: E402
-from mlflow.types.responses import ResponsesAgentRequest, ResponsesAgentResponse, ResponsesAgentStreamEvent  # noqa: E402
+from mlflow.types.responses import (  # noqa: E402
+    ResponsesAgentRequest,
+    ResponsesAgentResponse,
+    ResponsesAgentStreamEvent,
+)
 
 from polderbot.agent import PolderAgent, get_default_polderagent  # noqa: E402
 
