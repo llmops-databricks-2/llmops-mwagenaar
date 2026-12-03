@@ -1,17 +1,34 @@
 """Evaluate Polderbot responses against the evaluation dataset."""
 
 import json
+import os
 from pathlib import Path
 
+import mlflow
 import mlflow.genai
 from mlflow.genai.evaluation.entities import EvaluationResult
 from mlflow.genai.scorers import Correctness, Guidelines, scorer
 from mlflow.genai.scorers.base import Scorer
+from mlflow.types.responses import ResponsesAgentRequest
+from mlflow.types.responses_helpers import Message
 
-from polderbot.agent import PolderAgent
+from polderbot.agent import PolderAgent, get_response_text, remove_conversation_id_from_span
+from polderbot.config import ProjectConfig
 
 _EVALUATION_DATA_PATH = Path(__file__).parent / "resources" / "evaluation_data.json"
 _WORD_COUNT_THRESHOLD = 20
+
+
+def initialize_mlflow_experiment(cfg: ProjectConfig) -> None:
+    """Configure MLflow evaluation and tracing for a project environment.
+
+    Args:
+        cfg: Project settings containing the experiment and warehouse IDs.
+
+    """
+    mlflow.set_experiment(cfg.experiment_path)
+    mlflow.tracing.configure(span_processors=[remove_conversation_id_from_span])  # type: ignore
+    os.environ["MLFLOW_TRACING_SQL_WAREHOUSE_ID"] = cfg.warehouse_id
 
 
 def evaluate_agent(agent: PolderAgent, judge_endpoint: str | None) -> EvaluationResult:
@@ -33,9 +50,24 @@ def evaluate_agent(agent: PolderAgent, judge_endpoint: str | None) -> Evaluation
     if not judge_endpoint or not judge_endpoint.strip():
         raise ValueError("Configure judge_endpoint before running the evaluation.")
 
+    def predict(message: str) -> str:
+        """Generate text for MLflow evaluation from a Responses Agent result.
+
+        Args:
+            message: Evaluation question.
+
+        Returns:
+            The final assistant response text.
+
+        """
+        request = ResponsesAgentRequest(
+            input=[Message(role="user", content=message)],
+        )
+        return get_response_text(agent.predict(request))
+
     return mlflow.genai.evaluate(
         data=_load_evaluation_data(),
-        predict_fn=agent.generate_message,
+        predict_fn=predict,
         scorers=_get_scorers(judge_endpoint.strip()),
     )
 

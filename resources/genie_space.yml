@@ -4,6 +4,9 @@ resources:
       title: Polderbot meeting documents
       description: Ask questions about meetings, agenda items and their documents.
       warehouse_id: "${var.warehouse_id}"
+      permissions:
+        - service_principal_name: ${var.agent_service_principal_id}
+          level: CAN_RUN
       serialized_space:
         version: 2
         config:

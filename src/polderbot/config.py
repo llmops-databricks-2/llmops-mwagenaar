@@ -1,4 +1,4 @@
-"""Configuration management for Arxiv Curator."""
+"""Configuration management for Polderbot."""
 
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -23,6 +23,7 @@ class ProjectConfig(BaseModel):
     )
     embedding_service: str = Field(..., description="AI Gateway embedding model service name for the OpenAI client")
     experiment_path: str = Field(..., description="MLflow experiment path for this environment")
+    agent_app_name: str = Field(..., description="Databricks App name for this environment")
     lakebase_project_id: str = Field(..., description="Lakebase project ID")
     warehouse_id: str = Field(..., description="Warehouse ID")
     metadata_table: str = Field(..., description="Meeting document metadata table name")
@@ -58,6 +59,11 @@ class ProjectConfig(BaseModel):
             raise ValueError(f"Environment '{env}' not found in config file")
 
         return cls(**{"usage_policy_id": config_data.get("usage_policy_id"), **config_data[env]})
+
+    @property
+    def experiment_name(self) -> str:
+        """Expose the configured MLflow experiment using the agent's name."""
+        return self.experiment_path
 
     @property
     def schema(self) -> str:  # type: ignore

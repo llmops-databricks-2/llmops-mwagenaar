@@ -20,6 +20,7 @@ dev:
   embedding_service: "databricks-gte-large-en"
   warehouse_id: "77533c87900b022b"
   experiment_path: "/llmops/mwagenaar-dev"
+  agent_app_name: "agent-polderbot-dev"
   metadata_table: "documents_metadata"
   chunks_table: "document_chunks"
   # Your provisioned Lakebase project.
@@ -36,6 +37,7 @@ acc:
   embedding_service: "databricks-gte-large-en"
   warehouse_id: "77533c87900b022b"
   experiment_path: "/llmops/mwagenaar-acc"
+  agent_app_name: "agent-polderbot-acc"
   metadata_table: "documents_metadata"
   chunks_table: "document_chunks"
   # Your provisioned Lakebase project for this environment.
@@ -52,6 +54,7 @@ prd:
   embedding_service: "databricks-gte-large-en"
   warehouse_id: "77533c87900b022b"
   experiment_path: "/llmops/mwagenaar-prd"
+  agent_app_name: "agent-polderbot-prd"
   metadata_table: "documents_metadata"
   chunks_table: "document_chunks"
   # Your provisioned Lakebase project for this environment.

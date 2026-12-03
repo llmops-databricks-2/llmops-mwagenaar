@@ -1,4 +1,4 @@
-"""Lakebase pgvector search over the arXiv chunks Synced Table."""
+"""Lakebase pgvector search over the document chunks Synced Table."""
 
 from __future__ import annotations
 
@@ -36,13 +36,13 @@ def get_lakebase_branch(project_id: str) -> str:
 class LakebasePgVectorManager:
     """Search chunk embeddings in a Lakebase Synced Table with pgvector.
 
-    The Synced Table is a read-only copy of arxiv_chunks_table, created with a
+    The Synced Table is a read-only copy of the configured chunks table, created with a
     type override so that `embedding` is a pgvector vector column. Full-text
     search uses an expression index, built on the same expression the queries use.
     Connections use a writable endpoint on the project's production branch.
     """
 
-    synced_table_name = "arxiv_chunks_synced"
+    synced_table_name = "document_chunks_synced"
 
     def __init__(
         self,
@@ -131,15 +131,6 @@ class LakebasePgVectorManager:
         the indexes are missing, for example after the Synced Table was recreated.
         """
         with self.connection() as conn:
-            # Disabled: the lakebase_ann index (notebook 2.5, section 9) is the only
-            # vector index on embedding, so ai_search sees a single index type.
-            # conn.execute(
-            #     f"""
-            #     CREATE INDEX IF NOT EXISTS {self.synced_table_name}_embedding_hnsw
-            #     ON {self.table_name}
-            #     USING hnsw (embedding vector_cosine_ops)
-            #     """
-            # )
             conn.execute(
                 f"""
                 CREATE INDEX IF NOT EXISTS {sql.Identifier(f"{self.synced_table_name}_search_gin").as_string()}
@@ -163,12 +154,11 @@ class LakebasePgVectorManager:
         return list(response.data[0].embedding)
 
     def _fetch(self, sql: str, params: list[Any]) -> list[dict[str, Any]]:
-        with self.connection() as conn:
-            with conn.cursor() as cursor:
-                cursor.execute(sql, params)
-                rows = cursor.fetchall()
-                columns = [description.name for description in cursor.description]
-        return [dict(zip(columns, row)) for row in rows]
+        with self.connection() as conn, conn.cursor() as cursor:
+            cursor.execute(sql, params)
+            rows = cursor.fetchall()
+            columns = [description.name for description in cursor.description]
+        return [dict(zip(columns, row, strict=False)) for row in rows]
 
     def search(
         self,

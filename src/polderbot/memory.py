@@ -50,11 +50,11 @@ class LakebaseMemory:
                 """
             )
 
-    def load_messages(self, session_id: str) -> list[dict[str, Any]]:
-        """Load a session's messages in ascending creation-time order.
+    def load_messages(self, conversation_id: str) -> list[dict[str, Any]]:
+        """Load a conversation's messages in ascending creation-time order.
 
         Args:
-            session_id: Identifier of the session to load.
+            conversation_id: Identifier of the conversation to load.
 
         Returns:
             The stored messages, or an empty list if no messages exist.
@@ -72,18 +72,22 @@ class LakebaseMemory:
                     WHERE session_id = %s
                     ORDER BY created_at ASC, id ASC
                     """,
-                    (session_id,),
+                    (conversation_id,),
                 ).fetchall()
                 return [row[0] for row in result]
         except psycopg.OperationalError:
             self._reset_pool()
             raise
 
-    def save_messages(self, session_id: str, messages: list[dict[str, Any]]) -> None:
-        """Append messages to a session.
+    def save_messages(
+        self,
+        conversation_id: str,
+        messages: list[dict[str, Any]],
+    ) -> None:
+        """Append messages to a conversation.
 
         Args:
-            session_id: Identifier of the session to update.
+            conversation_id: Identifier of the conversation to update.
             messages: JSON-serializable messages to append.
 
         Raises:
@@ -96,7 +100,7 @@ class LakebaseMemory:
                 for msg in messages:
                     conn.execute(
                         "INSERT INTO session_messages (session_id, message_data) VALUES (%s, %s)",
-                        (session_id, json.dumps(msg)),
+                        (conversation_id, json.dumps(msg)),
                     )
         except psycopg.OperationalError:
             self._reset_pool()
